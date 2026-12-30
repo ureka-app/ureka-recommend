@@ -25,6 +25,7 @@ from app.errors import SearchError
 from app.genai import generate_json
 from app.interpret import PROMPT_VERSION, SYSTEM
 from app.main import app
+from app.prompt_sync import local_prompts
 from tests.test_interpret import Fakes, gemini_reply, model_output, post, real_settings
 from tests.test_rag_api import body
 
@@ -104,7 +105,8 @@ def ok_reply(request):
 # --- 꺼져 있을 때 ---
 
 
-def test_switch_is_off_by_default_and_nothing_is_created():
+def test_switch_is_off_by_default_and_nothing_is_created(monkeypatch):
+    monkeypatch.delenv("LANGFUSE_ENABLED")  # 시험 공통 준비가 넣은 값을 빼고 코드의 기본값을 본다
     application = bare_app()
     observability.start(application, settings())
     assert application.state.langfuse is None
@@ -758,3 +760,92 @@ def test_two_starts_at_the_same_time_leave_the_media_switch_as_it_was(monkeypatc
     # 두 시작 모두 잠금을 놓기 전에 이미 원래 값으로 되돌렸다. 끝 값만 보면 되돌리기가 잠금 밖으로 나간 것을 놓친다
     assert at_release == ["true", "true"]
     assert os.environ[observability.MEDIA_SWITCH] == "true"
+
+
+# --- 호출 기록과 Langfuse 프롬프트 연결(이슈 #2) ---
+
+
+class PromptStore:
+    """get_prompt만 가짜로 바꾼다. 나머지는 실제 SDK 클라이언트가 한다."""
+
+    def __init__(self, texts, error=None):
+        self.texts, self.error, self.calls = texts, error, 0
+
+    def __call__(self, client, name, *, label, **options):
+        from langfuse.api import NotFoundError
+        from langfuse.api import Prompt_Text as TextPrompt
+        from langfuse.model import TextPromptClient
+
+        self.calls += 1
+        if self.error:
+            raise self.error
+        if label not in self.texts:
+            raise NotFoundError(body="not found")
+        return TextPromptClient(
+            TextPrompt(name=name, version=7, config={}, labels=[label], tags=[], prompt=self.texts[label])
+        )
+
+
+def registered():
+    return {prompt.version: prompt.text for prompt in local_prompts()}
+
+
+def linked_call(traced, monkeypatch, store):
+    from langfuse import Langfuse
+
+    monkeypatch.setattr(Langfuse, "get_prompt", lambda client, name, **options: store(client, name, **options))
+    application, exporter = traced()
+    asyncio.run(observability.prompts_ready(application))
+    before = store.calls
+    result, _ = call_model(application, httpx.MockTransport(ok_reply))
+    assert result == {"answer": OUTPUT_TEXT}
+    assert store.calls == before  # 요청을 처리하는 동안에는 조회하지 않는다
+    by_name, finished = spans(application, exporter)
+    return attributes(by_name["interpret"]), finished
+
+
+def test_a_call_is_linked_to_the_registered_prompt_of_the_same_version(traced, monkeypatch):
+    texts = registered()
+    fields, finished = linked_call(traced, monkeypatch, PromptStore(texts))
+    assert (fields["prompt.name"], fields["prompt.version"]) == ("recommend-interpret", 7)
+    assert json.loads(fields["metadata.promptVersion"]) == PROMPT_VERSION  # 버전 이름도 그대로 남는다
+    assert not leaked(finished, texts[PROMPT_VERSION][:40])  # 본문은 싣지 않는다
+
+
+@pytest.mark.parametrize("case", ["missing", "different", "unreachable"])
+def test_a_call_without_a_matching_prompt_is_recorded_without_the_link(traced, monkeypatch, caplog, case):
+    texts = registered()
+    if case == "missing":
+        del texts[PROMPT_VERSION]
+    elif case == "different":
+        texts[PROMPT_VERSION] += " 화면에서 고친 문장"
+    store = PromptStore(texts, ConnectionError("langfuse is down") if case == "unreachable" else None)
+    with caplog.at_level("WARNING"):
+        fields, _ = linked_call(traced, monkeypatch, store)
+    assert "prompt.name" not in fields and json.loads(fields["metadata.promptVersion"]) == PROMPT_VERSION
+    if case == "unreachable":
+        assert store.calls == 1 and "could not be loaded" in caplog.text  # 끊긴 채로 14번 기다리지 않는다
+    else:
+        assert "not linked" in caplog.text and PROMPT_VERSION in caplog.text
+
+
+def test_waiting_for_prompts_is_bounded(monkeypatch):
+    application = bare_app()
+    asyncio.run(observability.prompts_ready(application))  # 추적이 꺼져 있으면 기다릴 것이 없다
+    release = threading.Event()
+    application.state.langfuse_prompts_loader = threading.Thread(target=release.wait, daemon=True)
+    application.state.langfuse_prompts_loader.start()
+    monkeypatch.setattr(observability, "PROMPTS_WAIT_SECONDS", 0.05)
+    started = time.monotonic()
+    asyncio.run(observability.prompts_ready(application))
+    release.set()
+    assert time.monotonic() - started < 2
+
+
+def test_tests_do_not_follow_a_dotenv_that_turns_langfuse_on(tmp_path):
+    # 개발자의 .env에 LANGFUSE_ENABLED=true가 있어도 시험이 실제 프로젝트로 기록을 보내지 않는다(tests/conftest.py)
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("LANGFUSE_ENABLED=true\nLANGFUSE_PUBLIC_KEY=pk\nLANGFUSE_SECRET_KEY=sk\n", encoding="utf-8")
+    config = Settings(_env_file=dotenv)
+    assert config.langfuse_public_key.get_secret_value() == "pk" and config.langfuse_enabled is False
+    assert get_settings().langfuse_enabled is False

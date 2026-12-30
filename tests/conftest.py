@@ -1,6 +1,12 @@
 """시험 공통 준비."""
 
+import os
+
 import pytest
+
+# 개발자의 .env에서 Langfuse를 켜 두었어도 시험은 실제 프로젝트로 기록을 보내지 않는다(환경 변수가 .env보다 앞선다).
+# 시험을 모으는 동안 만들어지는 설정에도 적용되도록 fixture가 아니라 여기서 정한다
+os.environ["LANGFUSE_ENABLED"] = "false"
 
 
 @pytest.fixture(autouse=True)

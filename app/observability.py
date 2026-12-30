@@ -9,6 +9,9 @@ langfuse는 개발용 의존성이라 서버 이미지에는 없다(로컬·평�
 `Record.question`(사용자 질문)과 `Record.answer`(모델 출력 원문)가 보낸다. 로컬·평가에서 프롬프트를 볼 때 쓰는 값이다.
 모델 출력은 검증·가공 전 원문이다. 모델이 뽑은 조건(filters)이 들어 있고, 모델이 입력(이전 대화 조건 포함)을
 되풀이하면 그 내용도 그대로 실린다. 그래서 이 스위치는 실제 사용자 문장이 있는 환경에서 켜지 않는다.
+호출 기록은 같은 버전의 Langfuse 프롬프트와 연결한다(이름과 Langfuse 버전 번호만 싣는다). 연결할 프롬프트는 시작할 때
+뒤에서 한 번 읽어 두고(`_load_prompts`), 요청을 처리하는 동안에는 Langfuse를 조회하지 않는다. 읽지 못했거나 저장소의
+본문과 다르면 연결하지 않고 버전 이름만 남긴다.
 이 모듈이 직접 싣지 않는 것: 프롬프트 본문(시스템 지시문), 코드가 조립한 모델 입력 블록, 코드가 만든 최종 검색
 명세. 이 모듈의 함수는 그런 값을 인자로 받지 않는다.
 문장은 글자로만 보낸다. Langfuse SDK는 기록의 값(문자열 안의 JSON 포함)에서 data URI나 미디어 모양의 값을 찾으면
@@ -41,6 +44,7 @@ from app.config import Settings
 logger = logging.getLogger(__name__)
 SHUTDOWN_SECONDS = 5.0  # 종료할 때 남은 기록을 보내려고 기다리는 최대 시간. 넘으면 버린다
 EXPORT_TIMEOUT_SECONDS = 5  # Langfuse로 보내는 요청 하나의 제한 시간(뒤에서 도는 전송 스레드에만 걸린다)
+PROMPTS_WAIT_SECONDS = 5.0  # 시작할 때 프롬프트 연결 준비를 기다리는 최대 시간. 넘으면 준비되는 대로 연결한다
 SDK_SCOPE = "langfuse-sdk"  # Langfuse SDK가 만든 관측의 계측 이름. 이 이름의 관측만 내보낸다
 SERVICE_NAME = "ureka-recommend"  # Langfuse 기록에 찍히는 서비스 이름
 MEDIA_SWITCH = "LANGFUSE_MEDIA_UPLOAD_ENABLED"  # SDK가 직접 읽는다. 기록 값의 data URI를 파일로 올리는 기능
@@ -57,6 +61,8 @@ def start(app: FastAPI, settings: Settings) -> None:
     """스위치가 켜져 있고 키가 있으면 Langfuse 클라이언트를 만든다. 실패하면 추적 없이 서비스한다."""
     app.state.langfuse = None
     app.state.langfuse_capture_text = False
+    app.state.langfuse_prompts = {}
+    app.state.langfuse_prompts_loader = None
     if not settings.langfuse_enabled:
         return
     public, secret = settings.langfuse_public_key.get_secret_value(), settings.langfuse_secret_key.get_secret_value()
@@ -111,6 +117,56 @@ def start(app: FastAPI, settings: Settings) -> None:
                     os.environ.pop(MEDIA_SWITCH, None)
                 else:
                     os.environ[MEDIA_SWITCH] = previous
+    if app.state.langfuse is not None:
+        loader = threading.Thread(
+            target=_load_prompts,
+            args=(app.state.langfuse, app.state.langfuse_prompts),
+            name="langfuse-prompts",
+            daemon=True,  # 끝나지 않은 조회가 프로세스 종료를 붙잡지 않는다
+        )
+        app.state.langfuse_prompts_loader = loader
+        loader.start()
+
+
+def _load_prompts(client: object, linked: dict[str, object]) -> None:
+    """등록된 프롬프트를 읽어 버전 이름 → Langfuse 프롬프트로 채운다. 실패하면 남은 것은 연결하지 않는다."""
+    try:
+        from langfuse.api import NotFoundError
+
+        from app.prompt_sync import local_prompts
+
+        missing = []
+        for prompt in local_prompts():
+            try:
+                remote = client.get_prompt(  # type: ignore[attr-defined]
+                    prompt.name,
+                    label=prompt.version,
+                    type="text",
+                    cache_ttl_seconds=0,
+                    max_retries=0,
+                    fetch_timeout_seconds=EXPORT_TIMEOUT_SECONDS,
+                )
+            except NotFoundError:
+                missing.append(prompt.version)
+                continue
+            if remote.prompt == prompt.text:
+                linked[prompt.version] = remote
+            else:  # 다른 본문에 연결하면 화면에서 쓰지 않은 프롬프트를 쓴 것으로 보인다
+                missing.append(prompt.version)
+        if missing:
+            logger.warning(
+                "Langfuse prompts not linked (missing or different): %s; run python -m app.prompt_sync",
+                ", ".join(missing),
+            )
+    except Exception:
+        logger.warning("Langfuse prompts could not be loaded; calls are recorded without the link", exc_info=True)
+
+
+async def prompts_ready(app: FastAPI) -> None:
+    """시작할 때 프롬프트 연결 준비를 PROMPTS_WAIT_SECONDS까지만 기다린다. 추적이 꺼져 있으면 바로 끝난다."""
+    loader = getattr(app.state, "langfuse_prompts_loader", None)
+    if loader is not None:
+        await asyncio.to_thread(loader.join, PROMPTS_WAIT_SECONDS)
 
 
 def _shutdown(client: object) -> None:
@@ -128,6 +184,8 @@ async def stop(app: FastAPI) -> None:
     client = getattr(app.state, "langfuse", None)
     app.state.langfuse = None
     app.state.langfuse_capture_text = False
+    app.state.langfuse_prompts = {}
+    app.state.langfuse_prompts_loader = None
     if client is None:
         return
     try:
@@ -259,6 +317,7 @@ def model_call(app: FastAPI, stage: str, model: str, prompt_version: str | None 
                 as_type="embedding" if stage == "embed" else "generation",
                 model=model,
                 metadata={"promptVersion": prompt_version} if prompt_version else None,
+                prompt=getattr(app.state, "langfuse_prompts", {}).get(prompt_version),
             )
         except Exception:
             logger.warning("Langfuse observation could not start", exc_info=True)

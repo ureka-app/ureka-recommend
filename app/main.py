@@ -36,6 +36,7 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     if not settings.mock_mode and settings.search_enabled:
         task = asyncio.create_task(readiness.monitor(application, settings))
     observability.start(application, settings)  # 꺼져 있으면 아무것도 하지 않는다(이슈 #61)
+    await observability.prompts_ready(application)
     try:
         yield
     finally:
