@@ -2,6 +2,8 @@
 
 정본은 저장소 파일(`app/prompts/*.txt`)이다. 서비스는 Langfuse에서 프롬프트를 받아 쓰지 않는다.
 이 스크립트는 같은 내용을 Langfuse에 올려, 버전별 본문과 실험 결과를 한곳에서 볼 수 있게 할 뿐이다.
+등록 대상은 코드가 쓸 수 있는 모든 버전이다(스위치에 따라 고르는 버전 포함). 추적(app/observability.py)은 같은
+목록으로 호출 기록을 Langfuse 프롬프트와 연결한다.
 
 사용법(저장소 루트에서):
     python -m app.prompt_sync --list     # 로컬 프롬프트와 해시만 출력(네트워크 없음)
@@ -51,18 +53,40 @@ class LocalPrompt:
 
 
 def local_prompts() -> list[LocalPrompt]:
-    """서비스가 실제로 쓰는 버전 상수에서 읽는다. 파일을 고치면 이 목록도 같이 바뀐다."""
-    from app.generate import BACKFILL_VERSION, GEN_VERSION
-    from app.interpret import PROMPT_VERSION
+    """코드가 쓸 수 있는 모든 버전. 버전 상수에서 읽으므로 상수를 바꾸면 이 목록도 같이 바뀐다.
 
-    return [
-        LocalPrompt(f"recommend-{stage}", version, (PROMPTS / f"{version}.txt").read_text(encoding="utf-8"))
-        for stage, version in (
-            ("interpret", PROMPT_VERSION),
-            ("generate", GEN_VERSION),
-            ("backfill", BACKFILL_VERSION),
+    장르 목록 자리(`{GENRES}`)는 채우기 전 원문으로 올린다. 후속 요청 프롬프트(`recommend-followup`)는 규칙 뒤에
+    예시를 붙인 글이다. 실제 요청에는 상황에 맞는 예시만 붙지만(app/prompt_examples.py) 버전 이름은 같으므로,
+    모든 예시를 붙인 글을 올린다.
+    """
+    from app import followup, generate, interpret, plot_search, prompt_examples
+
+    def text(version: str) -> str:
+        return (PROMPTS / f"{version}.txt").read_text(encoding="utf-8")
+
+    prompts = [
+        LocalPrompt(name, version, text(version))
+        for name, version in (
+            ("recommend-interpret", interpret.PROMPT_VERSION),
+            ("recommend-interpret", interpret.EXCLUSION_PROMPT_VERSION),
+            ("recommend-interpret", interpret.PLOT_PROMPT_VERSION),
+            ("recommend-generate", generate.GEN_VERSION),
+            ("recommend-backfill", generate.BACKFILL_VERSION),
+            ("recommend-find", plot_search.FIND_VERSION),
         )
     ]
+    examples = prompt_examples.render(followup.EXAMPLES)
+    for version, not_applied_version in (
+        (followup.PROMPT_VERSION, followup.NOT_APPLIED_VERSION),
+        (followup.EXCLUSION_PROMPT_VERSION, followup.EXCLUSION_NOT_APPLIED_VERSION),
+        (followup.PLOT_PROMPT_VERSION, followup.PLOT_NOT_APPLIED_VERSION),
+        (followup.AFTER_FIND_PROMPT_VERSION, followup.AFTER_FIND_NOT_APPLIED_VERSION),
+    ):
+        body = text(version) + "\n" + examples
+        prompts.append(LocalPrompt("recommend-followup", version, body))
+        # 직전 변경이 적용되지 않은 요청의 버전은 파일이 없다. 같은 글 끝에 문단 하나를 덧붙인 것이다
+        prompts.append(LocalPrompt("recommend-followup", not_applied_version, body + "\n" + followup.NOT_APPLIED_NOTE))
+    return prompts
 
 
 def plan(client, prompts: list[LocalPrompt], not_found: type[Exception]) -> list[tuple[LocalPrompt, str]]:
@@ -94,7 +118,7 @@ def apply(client, planned: list[tuple[LocalPrompt, str]], commit: str, report=la
             prompt=prompt.text,
             labels=[prompt.version],
             type="text",
-            config={"version": prompt.version, "sha256": prompt.sha256, "source": f"app/prompts/{prompt.version}.txt"},
+            config={"version": prompt.version, "sha256": prompt.sha256, "source": "app/prompts"},
             commit_message=commit,
         )
         created += 1

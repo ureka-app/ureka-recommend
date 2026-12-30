@@ -1,11 +1,16 @@
 """프롬프트 동기화 도구(app.prompt_sync) 시험(이슈 #61). Langfuse는 가짜 클라이언트로 대신한다."""
 
+import itertools
 import sys
 from types import SimpleNamespace
 
-from app import prompt_sync
+from app import followup, generate, genres, interpret, plot_search, prompt_sync
 from app.generate import BACKFILL_SYSTEM, BACKFILL_VERSION, GEN_SYSTEM, GEN_VERSION
 from app.interpret import PROMPT, PROMPT_VERSION
+from app.plot_search import FIND_SYSTEM, FIND_VERSION
+from app.prompt_examples import SITUATIONS
+
+TOTAL = 14  # 등록 대상 버전 수
 
 
 class Missing(Exception):
@@ -28,38 +33,64 @@ class FakeLangfuse:
         self.stored[(fields["name"], fields["labels"][0])] = fields["prompt"]
 
 
-def test_local_prompts_are_the_files_the_service_uses():
-    prompts = {p.name: p for p in prompt_sync.local_prompts()}
-    assert set(prompts) == {"recommend-interpret", "recommend-generate", "recommend-backfill"}
-    assert (prompts["recommend-interpret"].version, prompts["recommend-interpret"].text) == (PROMPT_VERSION, PROMPT)
-    assert (prompts["recommend-generate"].version, prompts["recommend-generate"].text) == (GEN_VERSION, GEN_SYSTEM)
-    assert (prompts["recommend-backfill"].version, prompts["recommend-backfill"].text) == (
-        BACKFILL_VERSION,
-        BACKFILL_SYSTEM,
-    )
-    assert "{GENRES}" in prompts["recommend-interpret"].text  # 채우기 전 원문을 올린다
+def by_version():
+    return {p.version: p for p in prompt_sync.local_prompts()}
+
+
+def test_local_prompts_are_the_texts_the_service_uses():
+    prompts = by_version()
+    assert prompts[PROMPT_VERSION].name == "recommend-interpret" and prompts[PROMPT_VERSION].text == PROMPT
+    assert (prompts[GEN_VERSION].name, prompts[GEN_VERSION].text) == ("recommend-generate", GEN_SYSTEM)
+    assert (prompts[BACKFILL_VERSION].name, prompts[BACKFILL_VERSION].text) == ("recommend-backfill", BACKFILL_SYSTEM)
+    assert (prompts[FIND_VERSION].name, prompts[FIND_VERSION].text) == ("recommend-find", FIND_SYSTEM)
+    assert "{GENRES}" in prompts[PROMPT_VERSION].text  # 채우기 전 원문을 올린다
+
+
+def test_every_version_the_code_can_use_is_registered_with_the_text_sent_to_the_model():
+    """스위치 조합마다 서비스가 고르는 버전과 지시문을 등록 목록과 견준다. 버전을 더하고 목록에 빠뜨리면 실패한다."""
+    prompts = by_version()
+    fill = ("{GENRES}", ", ".join(genres.COMMON_GENRES))
+    used = {GEN_VERSION, BACKFILL_VERSION, FIND_VERSION}
+    for exclusions, plot in itertools.product((False, True), repeat=2):
+        version, system, _ = interpret.prompt_parts(exclusions, plot)
+        assert prompts[version].text.replace(*fill) == system
+        used.add(version)
+    for exclusions, plot, after_find, not_applied in itertools.product((False, True), repeat=4):
+        request = SimpleNamespace(previousChangeNotApplied=not_applied)
+        version = followup.prompt_version(request, exclusions, plot, after_find)
+        system = followup.system(frozenset(SITUATIONS), not_applied, exclusions, plot, after_find)
+        assert prompts[version].name == "recommend-followup" and prompts[version].text.replace(*fill) == system
+        used.add(version)
+    constants = {
+        value
+        for module in (interpret, followup, generate, plot_search)
+        for name, value in vars(module).items()
+        if name.endswith("_VERSION") and isinstance(value, str)
+    }
+    assert used == set(prompts) == constants
+    assert len(prompts) == len(prompt_sync.local_prompts())  # 버전 이름이 겹치지 않는다(추적은 버전 이름으로 찾는다)
 
 
 def test_missing_versions_are_created_once_with_version_label_and_hash():
     client = FakeLangfuse()
     prompts = prompt_sync.local_prompts()
     planned = prompt_sync.plan(client, prompts, Missing)
-    assert [state for _, state in planned] == ["create", "create", "create"]
-    assert prompt_sync.apply(client, planned, "abc123") == 3
+    assert [state for _, state in planned] == ["create"] * TOTAL
+    assert prompt_sync.apply(client, planned, "abc123") == TOTAL
     first = client.created[0]
     assert first["name"] == "recommend-interpret" and first["labels"] == [PROMPT_VERSION] and first["type"] == "text"
     assert first["config"]["sha256"] == prompts[0].sha256 and first["commit_message"] == "abc123"
     # 다시 돌리면 아무것도 만들지 않는다
     again = prompt_sync.plan(client, prompts, Missing)
-    assert [state for _, state in again] == ["same", "same", "same"]
-    assert prompt_sync.apply(client, again, "abc123") == 0 and len(client.created) == 3
+    assert [state for _, state in again] == ["same"] * TOTAL
+    assert prompt_sync.apply(client, again, "abc123") == 0 and len(client.created) == TOTAL
 
 
 def test_same_version_name_with_different_text_changes_nothing():
     prompts = prompt_sync.local_prompts()
     client = FakeLangfuse({(prompts[0].name, prompts[0].version): prompts[0].text + " 몰래 고친 문장"})
     planned = prompt_sync.plan(client, prompts, Missing)
-    assert [state for _, state in planned] == ["conflict", "create", "create"]
+    assert [state for _, state in planned] == ["conflict"] + ["create"] * (TOTAL - 1)
     assert prompt_sync.apply(client, planned, "abc123") == 0 and client.created == []
 
 
@@ -94,8 +125,8 @@ def test_failure_in_the_middle_leaves_earlier_prompts_and_a_rerun_creates_only_t
     assert [p.name for p in reported] == ["recommend-interpret"] and len(client.created) == 1  # 앞의 것은 남는다
     client.recovered = True
     again = prompt_sync.plan(client, prompts, Missing)
-    assert [state for _, state in again] == ["same", "create", "create"]
-    assert prompt_sync.apply(client, again, "abc123") == 2
+    assert [state for _, state in again] == ["same"] + ["create"] * (TOTAL - 1)
+    assert prompt_sync.apply(client, again, "abc123") == TOTAL - 1
     assert prompt_sync.mismatched(client, prompts, Missing) == []
 
 
@@ -110,7 +141,7 @@ def test_readback_detects_a_label_that_points_to_other_text_after_creation():
 
     client = OtherWriter()
     prompts = prompt_sync.local_prompts()
-    assert prompt_sync.apply(client, prompt_sync.plan(client, prompts, Missing), "abc123") == 3
+    assert prompt_sync.apply(client, prompt_sync.plan(client, prompts, Missing), "abc123") == TOTAL
     assert [p.name for p in prompt_sync.mismatched(client, prompts, Missing)] == ["recommend-generate"]
 
 
@@ -139,9 +170,9 @@ class RealMissing(FakeLangfuse):
 def test_main_compares_without_writing_and_apply_creates_then_reads_back(monkeypatch, capsys):
     client = RealMissing()
     assert run_main(monkeypatch, client, []) == 0 and client.created == []  # 인자 없이는 읽기만 한다
-    assert run_main(monkeypatch, client, ["--apply", "--commit", "abc123"]) == 0 and len(client.created) == 3
+    assert run_main(monkeypatch, client, ["--apply", "--commit", "abc123"]) == 0 and len(client.created) == TOTAL
     out = capsys.readouterr().out
-    assert "created\trecommend-interpret\t" in out and "created_total\t3" in out
+    assert "created\trecommend-interpret\t" in out and "created_total\t14" in out
 
 
 def test_main_fails_when_the_readback_differs_or_keys_are_missing(monkeypatch, capsys):
@@ -164,4 +195,4 @@ def test_main_without_the_package_explains_and_fails(monkeypatch, capsys):
 def test_list_mode_prints_hashes_without_network(capsys):
     assert prompt_sync.main(["--list"]) == 0
     lines = capsys.readouterr().out.strip().splitlines()
-    assert len(lines) == 3 and lines[0].startswith(f"recommend-interpret\t{PROMPT_VERSION}\t")
+    assert len(lines) == TOTAL and lines[0].startswith(f"recommend-interpret\t{PROMPT_VERSION}\t")
