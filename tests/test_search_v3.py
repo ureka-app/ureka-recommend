@@ -648,7 +648,7 @@ def test_click_ids_never_leave_through_response_logs_traces_or_model_input(world
         assert SECRET_CLICK in json.dumps(fake.db_calls)  # 검색 입력에는 들어간다
         assert fake.db_calls[0]["contract_version"] == "rag-search-v3"
         by_name, finished = spans(app, exporter)
-        assert "recommend" in by_name and "interpret" in by_name  # 추적이 실제로 켜져 있었다
+        assert "첫 질문" in by_name and "interpret" in by_name  # 추적이 실제로 켜져 있었다
         assert not leaked(finished, SECRET_CLICK)
         assert SECRET_CLICK not in response.text and SECRET_CLICK not in caplog.text
         assert SECRET_CLICK not in json.dumps(fake.gemini_calls)

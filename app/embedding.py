@@ -47,7 +47,7 @@ def validate_vector(values: object) -> list[float]:
 
 
 def input_tokens(payload: object) -> int | None:
-    """임베딩 응답이 알려 준 입력 토큰 수. 응답에 없으면 None이다(추정하지 않는다). 지표에만 쓴다(이슈 #116)."""
+    """임베딩 응답이 알려 준 입력 토큰 수. 응답에 없으면 None이다(추정하지 않는다). 지표와 추적에만 쓴다(이슈 #116)."""
     usage = payload.get("usageMetadata") if isinstance(payload, dict) else None
     value = usage.get("promptTokenCount") if isinstance(usage, dict) else None
     return value if type(value) is int and value >= 0 else None
@@ -65,10 +65,10 @@ async def embed(
             try:
                 vector, attempts = await _embed_attempts(app, settings, query, deadline, sent)
             except SearchError as exc:
-                record.attempts(sent["count"])
+                record.attempts(sent["count"], sent.get("inputTokens"))
                 record.failed(exc.status, exc.code)
                 raise
-            record.attempts(attempts)
+            record.attempts(attempts, sent.get("inputTokens"))
             ok = True
             return vector, attempts
     finally:

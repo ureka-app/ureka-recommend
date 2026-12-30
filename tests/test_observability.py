@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -34,7 +35,6 @@ SYSTEM_TEXT = "합성 시스템 지시문 ZK3"
 OUTPUT_TEXT = "합성 출력 문장 WV9"
 KEYS = {"langfuse_enabled": True, "langfuse_public_key": "pk-synthetic", "langfuse_secret_key": "sk-synthetic"}
 CLOSED = "http://127.0.0.1:9"  # 아무도 듣지 않는 주소(연결 거부)
-COUNTER = itertools.count(1)
 
 
 def settings(**changes):
@@ -56,8 +56,9 @@ def traced():
         application = application or bare_app()
         exporter = InMemorySpanExporter()
         application.state.langfuse_exporter = exporter
-        # SDK는 공개 키마다 전송 통로를 하나만 만들어 다시 쓴다. 시험마다 다른 키를 써서 서로 섞이지 않게 한다
-        keys = {**KEYS, "langfuse_public_key": f"pk-test-{next(COUNTER)}"}
+        # SDK는 공개 키마다 전송 통로를 하나만 만들어 다시 쓴다. 시험마다 다른 키를 써서 서로 섞이지 않게 한다.
+        # 이 파일은 다른 시험 파일이 가져가면 따로 한 번 더 읽히므로, 차례 번호는 겹칠 수 있다
+        keys = {**KEYS, "langfuse_public_key": f"pk-test-{uuid.uuid4().hex}"}
         observability.start(application, settings(**{**keys, "langfuse_base_url": CLOSED, **changes}))
         started.append(application)
         return application, exporter
@@ -215,7 +216,7 @@ def test_calls_of_one_request_share_one_trace_named_by_the_request_id(traced):
     by_name, finished = spans(application, exporter)
     expected = application.state.langfuse.create_trace_id(seed="req-observability-2")
     assert {format(span.context.trace_id, "032x") for span in finished} == {expected}
-    root = by_name["recommend"]
+    root = by_name["첫 질문"]
     assert by_name["interpret"].parent.span_id == root.context.span_id
     assert by_name["generate"].parent.span_id == root.context.span_id
     fields = attributes(root)
@@ -472,10 +473,10 @@ def test_api_error_is_recorded_on_the_request_span(traced):
         response = post(TestClient(app), payload)
         assert response.status_code == 502 and response.json()["error"]["code"] == "AI_UPSTREAM_ERROR"
         by_name, finished = spans(app, exporter)
-        root = attributes(by_name["recommend"])
+        root = attributes(by_name["첫 질문"])
         assert root["level"] == "ERROR" and root["status_message"] == "AI_UPSTREAM_ERROR"
         assert json.loads(root["metadata.requestId"]) == payload["requestId"]
-        assert by_name["interpret"].parent.span_id == by_name["recommend"].context.span_id
+        assert by_name["interpret"].parent.span_id == by_name["첫 질문"].context.span_id
         assert not leaked(finished, SENTENCE)
     finally:
         app.dependency_overrides.clear()
@@ -528,7 +529,7 @@ def test_text_switch_sends_the_question_and_the_requested_output_but_never_the_p
                 )
             )
     by_name, finished = spans(application, exporter)
-    assert attributes(by_name["recommend"])["input"] == SENTENCE
+    assert attributes(by_name["첫 질문"])["input"] == SENTENCE
     assert json.loads(attributes(by_name["interpret"])["output"]) == {"answer": OUTPUT_TEXT}
     assert "output" not in attributes(by_name["generate"])  # 호출한 쪽이 요청하지 않은 단계의 출력은 보내지 않는다
     assert not leaked(finished, SYSTEM_TEXT, "HB5")  # 프롬프트 본문과 모델에 보낸 입력 블록은 켜도 보내지 않는다
@@ -547,7 +548,7 @@ def test_text_switch_on_the_api_records_the_question_and_the_interpretation(trac
         response = post(TestClient(app), body(query=SENTENCE))
         assert response.status_code == 200 and response.json()["responseType"] == "CLARIFY"
         by_name, finished = spans(app, exporter)
-        assert attributes(by_name["recommend"])["input"] == SENTENCE
+        assert attributes(by_name["첫 질문"])["input"] == SENTENCE
         assert json.loads(attributes(by_name["interpret"])["output"])["clarify_question"] == question
         assert not leaked(finished, SYSTEM[:40])  # 해석 프롬프트 본문은 나가지 않는다
     finally:
@@ -611,7 +612,7 @@ def test_text_is_sent_as_characters_only_and_nothing_is_queued_for_media_upload(
         )
     by_name, finished = spans(application, exporter)
     assert queue.qsize() == 0
-    assert attributes(by_name["recommend"])["input"] == DATA_URI  # 글자 그대로
+    assert attributes(by_name["첫 질문"])["input"] == DATA_URI  # 글자 그대로
     output = attributes(by_name["interpret"])["output"]
     assert isinstance(output, str) and json.loads(output) == raw  # 글자 그대로, 파일 참조로 바뀌지 않았다
     assert "@@@langfuseMedia" not in "".join(str(value) for span in finished for value in span.attributes.values())
@@ -704,7 +705,7 @@ def test_text_with_a_lone_surrogate_still_reaches_the_wire_format(traced):
                 for item in span.attributes:
                     sent[(span.name, item.key.removeprefix("langfuse.observation."))] = item.value.string_value
     assert json.loads(sent[("interpret", "output")]) == raw  # 표기만 바뀌고 같은 값으로 읽힌다
-    assert sent[("recommend", "input")] == "질문 \\ud83d QX7"
+    assert sent[("첫 질문", "input")] == "질문 \\ud83d QX7"
 
 
 def test_two_starts_at_the_same_time_leave_the_media_switch_as_it_was(monkeypatch):

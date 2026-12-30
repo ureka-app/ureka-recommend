@@ -28,6 +28,7 @@ from datetime import date, datetime
 from fastapi import FastAPI
 from pydantic import ValidationError
 
+from app import observability
 from app.candidates import Candidate, CandidateSet, SearchSpec
 from app.config import Settings
 from app.database import search_v2, search_v3
@@ -1184,8 +1185,10 @@ class SearchV2Source:
         if PERSON_CREDITS in body["filters"] and credits_now is not None and not credits_now():
             raise violation("PERSON_CREDITS_UNSUPPORTED")
         started = time.monotonic()
-        raw = await call_function(self.settings, vector, body, deadline)
-        searched = stage(started, 1)
-        result = parse_result(raw, body)
+        with observability.search_call(self.app, f"search_contents_v{contract.version}") as record:
+            raw = await call_function(self.settings, vector, body, deadline)
+            searched = stage(started, 1)
+            result = parse_result(raw, body)
+            record.candidates(len(result.relevance), len(result.famous))
         remaining(deadline)  # 검증하는 동안 마감이 지났으면 정상 후보(또는 정상 0건)로 돌려주지 않고 504로 끝낸다
         return result.model_copy(update={"execution": {"embedding": embedding, "search": searched}})
