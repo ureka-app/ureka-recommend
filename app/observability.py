@@ -40,6 +40,7 @@ from contextlib import ExitStack, contextmanager
 from fastapi import FastAPI
 
 from app.config import Settings
+from app.errors import SearchError
 
 logger = logging.getLogger(__name__)
 SHUTDOWN_SECONDS = 5.0  # 종료할 때 남은 기록을 보내려고 기다리는 최대 시간. 넘으면 버린다
@@ -252,8 +253,33 @@ class Record:
             **({"usage_details": usage} if usage else {}),
         )
 
-    def attempts(self, attempts: int) -> None:
-        self._update(metadata={"attempts": attempts})
+    def attempts(self, attempts: int, input_tokens: int | None = None) -> None:
+        """임베딩의 시도 횟수와 입력 토큰 수. 토큰 수는 응답이 알려 준 경우에만 있다(추정하지 않는다)."""
+        usage = {"usage_details": {"input": input_tokens}} if type(input_tokens) is int else {}
+        self._update(metadata={"attempts": attempts}, **usage)
+
+    def candidates(self, relevance: int, famous: int) -> None:
+        """검색이 돌려준 후보 수(관련도·유명작)."""
+        self._update(metadata={"relevanceCount": relevance, "famousCount": famous})
+
+    def result(self, response: dict) -> None:
+        """최종 응답의 요약. 종류·편수·코드만 고른다. 추천 이유·안내 문장·해석·작품 ID는 싣지 않는다."""
+        if self._observation is None:
+            return
+        try:
+            code = response.get("messageCode")
+            summary = {
+                "responseType": response.get("responseType"),
+                "resultCount": len(response.get("recommendations") or []),
+                "messageCode": code,
+                "shortage": response.get("shortage"),
+                "fallback": code == "M5",  # 고정 이유로 대체했다
+                "backfillCalled": "backfill" in (response["metadata"].get("execution") or {}),  # 보충 AI를 불렀다
+            }
+        except Exception:
+            logger.warning("Langfuse result summary failed", exc_info=True)
+            return
+        self._update(metadata=summary)
 
     def failed(self, status: int, code: str) -> None:
         self._update(level="ERROR", status_message=code, metadata={"httpStatus": status, "errorCode": code})
@@ -279,17 +305,29 @@ class Record:
 
 
 @contextmanager
-def request_span(app: FastAPI, request_id: str, request_kind: str) -> Iterator[Record]:
-    """요청 하나를 묶는 최상위 관측. 같은 요청 ID는 같은 추적으로 모인다."""
+def request_span(app: FastAPI, request_id: str, request_kind: str, follow_up: bool = False) -> Iterator[Record]:
+    """요청 하나를 묶는 최상위 관측. 같은 요청 ID는 같은 추적으로 모인다.
+
+    추천 요청에는 대화 ID가 없다. 로컬 도구가 `app.state.langfuse_session`에 대화 이름을 넣어 두면 그동안의 요청을
+    한 대화(Langfuse session)로 묶는다. 값은 하나라서 요청을 차례로 보내는 도구에서만 쓴다.
+    """
     client = getattr(app.state, "langfuse", None)
     stack = ExitStack()
     observation = None
     if client is not None:
         try:
+            session = getattr(app.state, "langfuse_session", None)
+            if session:
+                from langfuse import propagate_attributes
+
+                stack.enter_context(propagate_attributes(session_id=session))
+        except Exception:
+            logger.warning("Langfuse session could not be set", exc_info=True)
+        try:
             observation = stack.enter_context(
                 client.start_as_current_observation(
                     trace_context={"trace_id": client.create_trace_id(seed=request_id)},
-                    name="recommend",
+                    name="장르 추천" if request_kind == "GENRE" else "후속 질문" if follow_up else "첫 질문",
                     as_type="span",
                     metadata={"requestId": request_id, "requestKind": request_kind},
                 )
@@ -303,6 +341,30 @@ def request_span(app: FastAPI, request_id: str, request_kind: str) -> Iterator[R
             stack.close()  # 요청에서 난 예외는 그대로 전파된다. 관측을 닫다가 난 오류만 삼킨다
         except Exception:
             logger.warning("Langfuse request span could not end", exc_info=True)
+
+
+@contextmanager
+def search_call(app: FastAPI, function: str) -> Iterator[Record]:
+    """검색 함수(DB) 호출 하나. 함수 이름만 싣고 검색 조건·후보는 받지 않는다. 실패하면 오류 코드를 남긴다."""
+    client = getattr(app.state, "langfuse", None)
+    observation = None
+    if client is not None:
+        try:
+            observation = client.start_observation(name="search", as_type="retriever", metadata={"function": function})
+        except Exception:
+            logger.warning("Langfuse observation could not start", exc_info=True)
+    record = Record(observation)
+    try:
+        yield record
+    except SearchError as exc:
+        record.failed(exc.status, exc.code)
+        raise
+    finally:
+        if observation is not None:
+            try:
+                observation.end()
+            except Exception:
+                logger.warning("Langfuse observation could not end", exc_info=True)
 
 
 @contextmanager
